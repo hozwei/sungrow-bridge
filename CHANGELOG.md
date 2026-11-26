@@ -10,7 +10,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [1.1.0] - unreleased
+## [1.1.0] - 2026-11-26
 
 First public release. The HTTP API (`/api/v1/`), the keys in `data`, the unique ids and the structure of the Home
 Assistant configuration are the same as in 1.0.0.

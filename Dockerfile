@@ -9,9 +9,9 @@
 
 ARG BASE_IMAGE=python:3.15-slim
 
-# The state directory, prepared on the build machine (no emulation needed)
+# The program and state directories, prepared on the build machine (no emulation needed)
 FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS state
-RUN mkdir -p /out/state
+RUN mkdir -p /out/app /out/state
 
 FROM ${BASE_IMAGE}
 ARG BASE_DIGEST=""
@@ -25,6 +25,8 @@ LABEL org.opencontainers.image.title="sungrow-bridge" \
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     BRIDGE_STATE_DIR=/state
+# /app first with 0755: a COPY --chmod into a missing directory would create it with the files' mode
+COPY --from=state --chmod=0755 /out/app /app
 COPY --chmod=0644 sungrow_bridge.py sungrow_modbus.py /app/
 COPY --from=state --chown=10001:10001 --chmod=0700 /out/state /state
 USER 10001:10001
