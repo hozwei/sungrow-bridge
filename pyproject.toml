@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: 2026 The sungrow-bridge contributors
+# SPDX-License-Identifier: MIT
+#
+# Optional: lets pip or pipx install the bridge from the repository
+#   pipx install git+https://github.com/hozwei/sungrow-bridge@v1.1.0
+# which gives the command sungrow-bridge. Not needed for the container image or for
+# python3 sungrow_bridge.py. No dependencies: standard library only.
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sungrow-bridge"
+dynamic = ["version"]
+description = "Local, read-only bridge from a Sungrow SH-RT hybrid inverter (Modbus TCP) to Home Assistant (HTTP, JSON)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["sungrow", "modbus", "home-assistant", "solar", "inverter", "battery"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: Home Automation",
+]
+
+[project.urls]
+Homepage = "https://github.com/hozwei/sungrow-bridge"
+Issues = "https://github.com/hozwei/sungrow-bridge/issues"
+Changelog = "https://github.com/hozwei/sungrow-bridge/blob/main/CHANGELOG.md"
+
+[project.scripts]
+sungrow-bridge = "sungrow_bridge:main"
+
+[tool.setuptools]
+py-modules = ["sungrow_bridge", "sungrow_modbus"]
+
+[tool.setuptools.dynamic]
+version = { attr = "sungrow_bridge.VERSION" }
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "S", "BLE", "RUF"]
+ignore = [
+    "E731",   # small lambdas are fine
+    "S104",   # binding to all interfaces is the point of a server in a container
+    "S310",   # urllib with URLs the operator configured
+    "S311",   # random is only used for transaction ids and tests
+    "BLE001", # the service must survive any error in one cycle or one answer
+    "RUF001", # the names and texts use − and → on purpose
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S108", "B011", "E501", "RUF059", "UP031"]

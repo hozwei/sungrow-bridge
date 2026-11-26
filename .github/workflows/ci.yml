@@ -1,0 +1,108 @@
+# SPDX-FileCopyrightText: 2026 The sungrow-bridge contributors
+# SPDX-License-Identifier: MIT
+#
+# Checks every push to main and every pull request: ruff, the tests on every Python version that
+# is still supported upstream (3.11 to 3.15), and the container image for all three platforms
+# (amd64 and arm64 on native runners, arm/v7 emulated): the tests with the image's own Python,
+# then tests/image_smoke_test.sh against the stand-in inverter.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: ruff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: Install ruff
+        run: python -m pip install --disable-pip-version-check ruff==0.17.6
+      - name: Lint
+        run: ruff check .
+
+  test:
+    name: tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      # PyYAML only parses the generated Home Assistant configuration in the tests.
+      - name: Install PyYAML
+        run: python -m pip install --disable-pip-version-check PyYAML==6.0.4
+      - name: Tests
+        run: python -I -B -m unittest discover -s tests -v
+
+  image:
+    name: image (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+          - platform: linux/arm/v7
+            runner: ubuntu-24.04
+            emulate: arm
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up QEMU
+        if: matrix.emulate
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: ${{ matrix.emulate }}
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: sungrow-bridge:ci
+      - name: Unit tests with the image's Python
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          docker run --rm --platform "$PLATFORM" -v "$PWD:/src:ro" -w /src --entrypoint python3 \
+            sungrow-bridge:ci -I -B -m unittest discover -s tests
+      - name: Smoke test against the stand-in inverter
+        run: bash tests/image_smoke_test.sh sungrow-bridge:ci "${{ matrix.platform }}"

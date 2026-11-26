@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: 2026 The sungrow-bridge contributors
+# SPDX-License-Identifier: MIT
+#
+# Example for Docker Compose. Set SUNGROW_HOST, then: docker compose up -d
+# Check:   curl http://<docker host>:8080/api/v1/values
+# Home Assistant configuration: open http://<docker host>:8080/api/v1/homeassistant.yaml
+# All settings: README.md, "Configuration".
+
+services:
+  sungrow-bridge:
+    image: ghcr.io/hozwei/sungrow-bridge:1
+    container_name: sungrow-bridge
+    restart: unless-stopped
+    environment:
+      SUNGROW_HOST: "192.0.2.50"   # IP address of the inverter's LAN port or of its WiNet-S dongle
+      SUNGROW_SERIAL: ""           # optional; empty: the serial number of the first connection is kept
+      TZ: "Europe/Berlin"          # your time zone
+      BRIDGE_LANG: "en"            # entity names in Home Assistant: en or de
+    ports:
+      - "8080:8080"
+    volumes:
+      - sungrow-state:/state       # counter state, survives updates
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 128m
+    pids_limit: 64
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  sungrow-state:

@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 The sungrow-bridge contributors
+# SPDX-License-Identifier: MIT
+#
+# Weekly update pull requests for the actions in .github/workflows/ (pinned to commit SHAs with
+# their version in a comment). No waiting period: an update is proposed as soon as it is released.
+# The base image is not handled here: the weekly run of image.yml rebuilds on the current
+# python:<line>-slim and opens an issue when a newer Python line is stable.
+
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

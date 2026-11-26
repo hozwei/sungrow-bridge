@@ -1,0 +1,4 @@
+# Only the two program files go into the image.
+*
+!sungrow_bridge.py
+!sungrow_modbus.py

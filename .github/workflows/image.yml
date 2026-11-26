@@ -1,0 +1,344 @@
+# SPDX-FileCopyrightText: 2026 The sungrow-bridge contributors
+# SPDX-License-Identifier: MIT
+#
+# Builds, tests and publishes the container image ghcr.io/<owner>/sungrow-bridge.
+#
+#   Tag push v1.2.3     Release: image for linux/amd64, linux/arm64 and linux/arm/v7 with the tags
+#                       1.2.3, 1.2, 1, latest and 1.2.3-<yyyymmdd>, SBOM and provenance attached by
+#                       BuildKit, a GitHub artifact attestation, then the GitHub release with the
+#                       section of CHANGELOG.md.
+#   Mondays 04:23 UTC   Weekly update check: rebuilds the newest release if the base image
+#   (and by hand)       (python:<line>-slim) changed since the published image was built, tests it on
+#                       all three platforms and publishes it under the same tags plus a new dated
+#                       tag; by hand with "force" even without a change. It also opens an issue when
+#                       a newer Python line is stable; switching lines stays a deliberate change.
+#
+# Every platform is tested before anything is pushed: the unit tests run inside the image (with the
+# image's own Python) and tests/image_smoke_test.sh starts it against the stand-in inverter. The
+# base image is pinned to one digest for all jobs, so the tested and the published image are built
+# from the same base.
+
+name: Image
+
+on:
+  push:
+    tags: ['v*']
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and publish even if the base image did not change
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read # read the label of the published image
+      issues: write # report a new Python line
+    outputs:
+      ref: ${{ steps.ref.outputs.ref }}
+      sha: ${{ steps.ref.outputs.sha }}
+      version: ${{ steps.ref.outputs.version }}
+      image: ${{ steps.ref.outputs.image }}
+      base: ${{ steps.base.outputs.base }}
+      digest: ${{ steps.base.outputs.digest }}
+      date: ${{ steps.base.outputs.date }}
+      publish: ${{ steps.decide.outputs.publish }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      # The tag, the version in the code and the changelog must agree.
+      - name: Which release
+        id: ref
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          echo "image=$(printf 'ghcr.io/%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = push ]; then
+            ref=$TAG
+          else
+            ref=$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n 1)
+          fi
+          if [ -z "$ref" ]; then
+            echo "No release yet; nothing to rebuild."
+            exit 0
+          fi
+          if ! printf '%s' "$ref" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::The tag $ref is not of the form v1.2.3."
+            exit 1
+          fi
+          version=${ref#v}
+          git checkout --quiet "refs/tags/$ref"
+          code=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' sungrow_bridge.py)
+          if [ "$code" != "$version" ]; then
+            echo "::error file=sungrow_bridge.py::VERSION is '$code', the tag says $version."
+            exit 1
+          fi
+          if ! grep -Eq "^## \[$(printf '%s' "$version" | sed 's/[.]/\\./g')\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md; then
+            echo "::error file=CHANGELOG.md::No section '## [$version] - <YYYY-MM-DD>'."
+            exit 1
+          fi
+          {
+            echo "ref=$ref"
+            echo "sha=$(git rev-parse HEAD)"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to the registry
+        if: steps.ref.outputs.ref != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Base image
+        id: base
+        if: steps.ref.outputs.ref != ''
+        env:
+          IMAGE: ${{ steps.ref.outputs.image }}
+          VERSION: ${{ steps.ref.outputs.version }}
+        run: |
+          base=$(sed -n 's/^ARG BASE_IMAGE=\(.*\)$/\1/p' Dockerfile)
+          digest=$(docker buildx imagetools inspect "$base" --format '{{json .Manifest}}' | jq -r .digest)
+          case $digest in sha256:*) ;; *) echo "::error::No digest for $base."; exit 1 ;; esac
+          published=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Image}}' 2> /dev/null |
+            jq -r 'if has("config") then .config.Labels["org.opencontainers.image.base.digest"]
+                   else .["linux/amd64"].config.Labels["org.opencontainers.image.base.digest"] end // ""' || true)
+          echo "Base image $base is now $digest; $IMAGE:$VERSION was built on ${published:-(unknown)}."
+          {
+            echo "base=$base"
+            echo "digest=$digest"
+            echo "published=$published"
+            echo "date=$(date -u +%Y%m%d)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Rebuild?
+        id: decide
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+          EVENT: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
+          DIGEST: ${{ steps.base.outputs.digest }}
+          PUBLISHED: ${{ steps.base.outputs.published }}
+        run: |
+          if [ -z "$REF" ]; then
+            publish=false
+          elif [ "$EVENT" = push ] || [ "$FORCE" = true ] || [ "$DIGEST" != "$PUBLISHED" ]; then
+            publish=true
+          else
+            publish=false
+            echo "The base image did not change; nothing to publish."
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "### $REF: publish=$publish" >> "$GITHUB_STEP_SUMMARY"
+
+      # A new Python line is a deliberate change (Dockerfile, tests, docs), never automatic.
+      - name: Newer Python line?
+        if: github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          line=$(sed -n 's/^ARG BASE_IMAGE=python:\([0-9]*\)\.\([0-9]*\)-slim$/\1.\2/p' Dockerfile)
+          case $line in
+            [0-9]*.[0-9]*) ;;
+            *) echo "::warning::Base image line not recognised."; exit 0 ;;
+          esac
+          next="${line%%.*}.$((${line#*.} + 1))"
+          status=$(curl -fsS https://peps.python.org/api/release-cycle.json | jq -r --arg v "$next" '.[$v].status // ""')
+          hub=$(curl -s -o /dev/null -w '%{http_code}' \
+            "https://registry.hub.docker.com/v2/repositories/library/python/tags/$next-slim")
+          echo "Python $next: python.org status '${status:-none}', Docker Hub python:$next-slim HTTP $hub"
+          if [ "$status" = bugfix ] && [ "$hub" = 200 ]; then
+            title="Python $next is stable: move the base image to python:$next-slim"
+            open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq 'length')
+            if [ "$open" = 0 ]; then
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body \
+                "python.org lists Python $next as a stable (bugfix) release and the official image python:$next-slim exists. Change ARG BASE_IMAGE and the base.name label in the Dockerfile, the Python versions in the workflows and the documentation, run the tests and release. The weekly check keeps rebuilding on the current line until then."
+            fi
+          fi
+
+  test:
+    name: test (${{ matrix.platform }})
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+          - platform: linux/arm/v7
+            runner: ubuntu-24.04
+            emulate: arm
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.sha }}
+      - name: Set up QEMU
+        if: matrix.emulate
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: ${{ matrix.emulate }}
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: sungrow-bridge:test
+          build-args: |
+            BASE_IMAGE=${{ needs.prepare.outputs.base }}@${{ needs.prepare.outputs.digest }}
+            BASE_DIGEST=${{ needs.prepare.outputs.digest }}
+      - name: Unit tests with the image's Python
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          docker run --rm --platform "$PLATFORM" -v "$PWD:/src:ro" -w /src --entrypoint python3 \
+            sungrow-bridge:test -I -B -m unittest discover -s tests
+      - name: Smoke test against the stand-in inverter
+        run: bash tests/image_smoke_test.sh sungrow-bridge:test "${{ matrix.platform }}"
+
+  publish:
+    name: publish
+    needs: [prepare, test]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # push the image
+      id-token: write # sign the attestation
+      attestations: write # store the attestation
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.sha }}
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to the registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ needs.prepare.outputs.image }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.ref }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.ref }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.ref }}
+            type=raw,value=latest
+            type=raw,value=${{ needs.prepare.outputs.version }}-${{ needs.prepare.outputs.date }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+            org.opencontainers.image.base.digest=${{ needs.prepare.outputs.digest }}
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BASE_IMAGE=${{ needs.prepare.outputs.base }}@${{ needs.prepare.outputs.digest }}
+            BASE_DIGEST=${{ needs.prepare.outputs.digest }}
+          provenance: mode=max
+          sbom: true
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ needs.prepare.outputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Summary
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### Published $IMAGE@$DIGEST"
+            echo
+            printf '%s\n' "$TAGS" | sed 's/^/- `/; s/$/`/'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: GitHub release
+    needs: [prepare, publish]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # create the release
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.sha }}
+      - name: Release notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          awk -v v="$VERSION" 'index($0, "## [" v "] - ") == 1 { on = 1; next } on && /^## \[/ { exit } on' \
+            CHANGELOG.md > notes.md
+          minor=${VERSION%.*}
+          major=${VERSION%%.*}
+          cat >> notes.md << EOF
+
+          ### Container image
+
+          \`$IMAGE:$VERSION\` (also \`$minor\`, \`$major\` and \`latest\`) for linux/amd64, linux/arm64 and linux/arm/v7,
+          digest \`$DIGEST\`. The tags move when the weekly check rebuilds the image on an updated base image;
+          the tag \`$VERSION-<yyyymmdd>\` of each build stays.
+
+          Verify where it was built: \`gh attestation verify oci://$IMAGE:$VERSION --owner ${GITHUB_REPOSITORY_OWNER}\`
+          EOF
+          cat notes.md
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.ref }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file notes.md
